@@ -1,11 +1,16 @@
 #include "infer/sam3infer.hpp"
 #include "common/npy_utils.hpp"
 #include "common/object.hpp"
+#include "common/trtSampling.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <unistd.h>
 
 static double now_ms()
 {
@@ -38,8 +43,9 @@ static inline float sigmoid(float x)
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-Sam3Infer::Sam3Infer(const ModelPaths& paths)
+Sam3Infer::Sam3Infer(const ModelPaths& paths, int device_id)
     : paths_(paths)
+    , device_id_(device_id)
     , vision_model_(std::make_unique<VisionModel>())
     , text_model_(std::make_unique<TextModel>())
     , decoder_model_(std::make_unique<DecoderModel>())
@@ -48,6 +54,9 @@ Sam3Infer::Sam3Infer(const ModelPaths& paths)
 
 Sam3Infer::~Sam3Infer()
 {
+    // 析构可能发生在与初始化不同的线程，先恢复该模型所属设备的上下文。
+    (void)aclrtSetDevice(device_id_);
+
     if (fpn_pos_2_buf_ != nullptr)
     {
         aclrtFree(fpn_pos_2_buf_);
@@ -132,9 +141,103 @@ bool Sam3Infer::initialize()
         return false;
     }
 
+    const std::array<size_t, 6> expected_decoder_inputs{
+        1ULL * 256 * 288 * 288 * sizeof(float),
+        1ULL * 256 * 144 * 144 * sizeof(float),
+        1ULL * 256 * 72 * 72 * sizeof(float),
+        1ULL * 256 * 72 * 72 * sizeof(float),
+        1ULL * TEXT_LENGTH * TEXT_DIM * sizeof(float),
+        1ULL * TEXT_LENGTH * sizeof(bool)};
+
+    const std::array<size_t, 4> expected_decoder_outputs{
+        1ULL * MAX_MASKS * MASK_SIZE * MASK_SIZE * sizeof(float),
+        1ULL * MAX_MASKS * 4 * sizeof(float),
+        1ULL * MAX_MASKS * sizeof(float),
+        sizeof(float)};
+
+    if (decoder_model_->input_count() != expected_decoder_inputs.size() ||
+        decoder_model_->output_count() != expected_decoder_outputs.size())
+    {
+        std::cerr << "Decoder model I/O count mismatch: expected " << expected_decoder_inputs.size()
+                  << " inputs and " << expected_decoder_outputs.size() << " outputs, got "
+                  << decoder_model_->input_count() << " input(s) and " << decoder_model_->output_count()
+                  << " output(s)" << std::endl;
+        return false;
+    }
+    for (size_t i = 0; i < expected_decoder_inputs.size(); ++i)
+    {
+        if (decoder_model_->input_size(i) != expected_decoder_inputs[i])
+        {
+            std::cerr << "Decoder input " << i << " size mismatch: expect " << expected_decoder_inputs[i]
+                      << ", got " << decoder_model_->input_size(i) << std::endl;
+            return false;
+        }
+    }
+
+    const uint32_t vision_output_count = vision_model_->output_count();
+    if (vision_model_->input_count() != 1 ||
+        (vision_output_count != 3 && vision_output_count != 4))
+    {
+        std::cerr << "Vision model I/O count mismatch: expected 1 input and 3 or 4 outputs, got "
+                  << vision_model_->input_count() << " input(s) and " << vision_output_count << " output(s)"
+                  << std::endl;
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i)
+    {
+        // fpn_feat_0/1 keep symbolic spatial dimensions in some ONNX exports.
+        // ATC therefore reports a maximum output-buffer capacity that can be
+        // larger than the fixed logical tensor consumed by the Decoder.
+        const size_t required_size = decoder_model_->input_size(i);
+        if (vision_model_->output_size(i) < required_size)
+        {
+            std::cerr << "Vision output " << i << " buffer is too small: Decoder requires " << required_size
+                      << " bytes, Vision provides " << vision_model_->output_size(i) << " bytes" << std::endl;
+            return false;
+        }
+    }
+    std::cout << "TRT-compatible sampling enabled: full-image half-pixel resize, "
+              << "crop warp from original image, raw mask > 0.5 (all components). "
+              << "AIPP normalization is baked into Vision OM; use the updated vision.cfg."
+              << std::endl;
+    // Some SAM3 ONNX exports retain fpn_pos_2 as the fourth Vision output.
+    // The runtime intentionally keeps using the external, validated constant .npy
+    // so both the 3-output and 4-output export variants follow the same path.
+    if (vision_output_count == 4 && vision_model_->output_size(3) < decoder_model_->input_size(3))
+    {
+        std::cerr << "Vision output 3 (fpn_pos_2) buffer is too small: Decoder requires "
+                  << decoder_model_->input_size(3) << " bytes, Vision provides " << vision_model_->output_size(3)
+                  << " bytes" << std::endl;
+        return false;
+    }
+
+    if (text_model_->input_count() != 2 || text_model_->output_count() != 2 ||
+        text_model_->output_size(0) != decoder_model_->input_size(4) ||
+        text_model_->output_size(1) != decoder_model_->input_size(5))
+    {
+        std::cerr << "Text model I/O layout mismatch" << std::endl;
+        return false;
+    }
+
+    for (size_t i = 0; i < expected_decoder_outputs.size(); ++i)
+    {
+        if (decoder_model_->output_size(i) != expected_decoder_outputs[i])
+        {
+            std::cerr << "Decoder output " << i << " size mismatch: expect " << expected_decoder_outputs[i]
+                      << ", got " << decoder_model_->output_size(i) << std::endl;
+            return false;
+        }
+    }
+
     if (!load_fpn_pos_2())
     {
         std::cerr << "Load fpn_pos_2_constant.npy failed" << std::endl;
+        return false;
+    }
+    if (fpn_pos_2_size_ != decoder_model_->input_size(3))
+    {
+        std::cerr << "fpn_pos_2 size mismatch: Decoder requires " << decoder_model_->input_size(3)
+                  << " bytes, constant provides " << fpn_pos_2_size_ << " bytes" << std::endl;
         return false;
     }
 
@@ -305,6 +408,8 @@ bool Sam3Infer::get_or_encode_text(const TextPrompt& prompt,
 
 object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
 {
+    std::lock_guard<std::mutex> lock(inference_mutex_);
+
     double total_t0 = now_ms();
     object::DetectionBoxArray results;
     if (input == nullptr || input->image.empty())
@@ -313,19 +418,22 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
         return results;
     }
 
-    // 多线程环境（如 FastAPI/uvicorn）下，当前线程可能没有 ACL device context，
-    // 这里显式设置 device 0，确保后续 ACL 调用在当前线程可用。
-    int device_id = 0;
-    aclError ret = aclrtGetDevice(&device_id);
-    if (ret != ACL_SUCCESS)
+    // FastAPI/uvicorn 的工作线程可能没有 ACL device context，或者继承了其他
+    // device 的 context。每次推理都确保当前线程绑定到模型初始化时的设备。
+    int current_device = -1;
+    aclError ret = aclrtGetDevice(&current_device);
+    if (ret != ACL_SUCCESS || current_device != device_id_)
     {
-        ret = aclrtSetDevice(0);
-        if (ret != ACL_SUCCESS)
+        ret = aclrtSetDevice(device_id_);
+        if (ret != ACL_SUCCESS && ret != ACL_ERROR_REPEAT_INITIALIZE)
         {
-            std::cerr << "aclrtSetDevice(0) failed: " << ret << std::endl;
+            std::cerr << "aclrtSetDevice(" << device_id_ << ") failed: " << ret << std::endl;
+            if (input->obj_refine) throw std::runtime_error("obj-refine failed to bind Ascend device");
             return results;
         }
     }
+
+    if (input->obj_refine) return forward_refine(*input);
 
     // 1. Vision encoder：每次 forward 都执行
     ret = vision_model_->encode(input->image);
@@ -335,14 +443,22 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
         return results;
     }
 
+    results = decode_current_image(*input);
+    std::cout << "[Time] Sam3Infer forward total: " << (now_ms() - total_t0) << " ms" << std::endl;
+    return results;
+}
+
+object::DetectionBoxArray Sam3Infer::decode_current_image(const Sam3Input& input, bool strict)
+{
+    object::DetectionBoxArray results;
     std::array<void*, 3> vision_features{
         vision_model_->feature_ptr(0),
         vision_model_->feature_ptr(1),
         vision_model_->feature_ptr(2)};
     std::array<size_t, 3> vision_sizes{
-        vision_model_->output_size(0),
-        vision_model_->output_size(1),
-        vision_model_->output_size(2)};
+        decoder_model_->input_size(0),
+        decoder_model_->input_size(1),
+        decoder_model_->input_size(2)};
 
     auto process_one = [&](const std::string& class_name,
                            void* text_features, void* text_mask,
@@ -354,13 +470,14 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
         if (ret != ACL_SUCCESS)
         {
             std::cerr << "Decoder execute failed: " << ret << std::endl;
+            if (strict) throw std::runtime_error("obj-refine decoder failed: " + std::to_string(ret));
             return false;
         }
 
         object::DetectionBoxArray batch = postprocess(
-            input->image,
-            input->confidence_threshold,
-            input->need_mask,
+            input.image,
+            input.confidence_threshold,
+            input.need_mask,
             class_name,
             decoder_model_->pred_masks_ptr(),
             decoder_model_->pred_boxes_ptr(),
@@ -371,9 +488,9 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
         return true;
     };
 
-    if (!input->external_text_features.empty())
+    if (!input.external_text_features.empty())
     {
-        for (const auto& ext : input->external_text_features)
+        for (const auto& ext : input.external_text_features)
         {
             void* text_features = nullptr;
             void* text_mask     = nullptr;
@@ -381,6 +498,7 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
             if (ret != ACL_SUCCESS)
             {
                 std::cerr << "Upload external text feature failed: " << ret << std::endl;
+                if (strict) throw std::runtime_error("obj-refine text feature upload failed");
                 continue;
             }
             process_one(ext.class_name.empty() ? "object" : ext.class_name,
@@ -388,9 +506,9 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
                         ext_text_features_size_, ext_text_mask_size_);
         }
     }
-    else if (!input->text_prompts.empty())
+    else if (!input.text_prompts.empty())
     {
-        for (const auto& prompt : input->text_prompts)
+        for (const auto& prompt : input.text_prompts)
         {
             void* text_features = nullptr;
             void* text_mask     = nullptr;
@@ -399,6 +517,7 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
             if (!get_or_encode_text(prompt, text_features, text_mask, text_feature_size, text_mask_size))
             {
                 std::cerr << "Text encode failed for prompt: " << prompt.text << std::endl;
+                if (strict) throw std::runtime_error("obj-refine text encoder failed");
                 continue;
             }
             process_one(prompt.text.empty() ? "object" : prompt.text,
@@ -411,9 +530,140 @@ object::DetectionBoxArray Sam3Infer::forward(std::shared_ptr<Sam3Input> input)
         std::cerr << "No text prompt or external text feature provided" << std::endl;
     }
 
-    double total_t1 = now_ms();
-    std::cout << "[Time] Sam3Infer forward total: " << (total_t1 - total_t0) << " ms" << std::endl;
     return results;
+}
+
+object::DetectionBoxArray Sam3Infer::forward_refine(Sam3Input& input)
+{
+    const double started = now_ms();
+    input.crop_config.validate();
+    if (input.pre_detect_prompts.empty() || !input.external_text_features.empty())
+        throw std::invalid_argument("obj-refine requires pre-detect text prompts and no external features");
+    const auto valid_threshold = [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; };
+    if (!valid_threshold(input.confidence_threshold) ||
+        (input.pre_detect_confidence != -1.0f && !valid_threshold(input.pre_detect_confidence)))
+        throw std::invalid_argument("Invalid obj-refine confidence threshold");
+    auto& stats = input.refine_stats;
+    stats = RefineStats{};
+    auto encode = [&](const cv::Mat& image, const cv::Rect* crop = nullptr) {
+        const aclError ret = crop ? vision_model_->encode_crop(image, *crop) : vision_model_->encode(image);
+        if (ret != ACL_SUCCESS)
+            throw std::runtime_error("obj-refine vision encoder failed: " + std::to_string(ret));
+    };
+
+    Sam3Input stage;
+    stage.image = input.image;
+    stage.need_mask = input.need_mask;
+    stage.confidence_threshold = input.pre_detect_confidence < 0 ?
+        input.confidence_threshold : input.pre_detect_confidence;
+    stage.text_prompts = input.pre_detect_prompts;
+    encode(stage.image);
+    auto pre_results = decode_current_image(stage, true);
+    stats.pre_detections = static_cast<int>(pre_results.size());
+    stats.pre_detect_ms = now_ms() - started;
+    // Upstream keeps pre-detections even when merge_results=false.
+    object::DetectionBoxArray results = pre_results;
+
+    double t = now_ms();
+    if (input.merge_results && !input.text_prompts.empty())
+    {
+        stage.confidence_threshold = input.confidence_threshold;
+        stage.text_prompts = input.text_prompts;
+        auto full = decode_current_image(stage, true); // reuse original features BEFORE any crop encode
+        results.insert(results.end(), full.begin(), full.end());
+    }
+    stats.full_refine_ms = now_ms() - t;
+
+    t = now_ms();
+    std::vector<size_t> ranked(pre_results.size());
+    std::iota(ranked.begin(), ranked.end(), 0);
+    std::stable_sort(ranked.begin(), ranked.end(), [&](size_t a, size_t b) {
+        return pre_results[a].score > pre_results[b].score;
+    });
+    std::vector<sam3::refine::Rect> seed_boxes;
+    for (size_t idx : ranked)
+    {
+        const auto& b = pre_results[idx].box;
+        seed_boxes.push_back({b.left, b.top, b.right, b.bottom});
+    }
+    // No refine text: return pre-detections without useless crop encodes.
+    const auto plan = input.text_prompts.empty() ? sam3::refine::CropPlan{} :
+        sam3::refine::plan_crops(seed_boxes, input.image.cols, input.image.rows, input.crop_config);
+    stats.candidate_crops = plan.candidate_count;
+    stats.limited = plan.limited;
+    stats.crop_plan_ms = now_ms() - t;
+
+    // Assemble one block so multiple Uvicorn workers' crop lines are less
+    // likely to interleave. PID identifies the serving native model process.
+    std::vector<sam3::refine::CropRoi> crop_rois;
+    std::ostringstream crop_log;
+    crop_log << std::fixed << std::setprecision(3);
+    crop_log << "[OmniCrop] pid=" << getpid() << " input_boxes=" << seed_boxes.size()
+             << " output_crops=" << plan.candidate_count << " selected_crops=" << plan.crops.size()
+             << " limited=" << plan.limited << " image=" << input.image.cols << 'x' << input.image.rows
+             << " max_size=" << input.crop_config.max_size << " max_crops=" << input.crop_config.max_crops << '\n';
+    for (size_t i = 0; i < plan.crops.size(); ++i)
+    {
+        const auto& crop = plan.crops[i];
+        crop_rois.push_back(sam3::refine::crop_roi(crop, input.image.cols, input.image.rows));
+        const auto& roi = crop_rois.back();
+        crop_log << "[OmniCrop] pid=" << getpid() << " crop[" << i << "]: x1=" << crop.x1
+                 << ", y1=" << crop.y1 << ", x2=" << crop.x2 << ", y2=" << crop.y2
+                 << ", w=" << crop.width() << ", h=" << crop.height() << '\n';
+        crop_log << "[OmniCrop] pid=" << getpid() << " roi[" << i << "]: x=" << roi.x
+                 << ", y=" << roi.y << ", w=" << roi.width << ", h=" << roi.height
+                 << ", x2=" << roi.x + roi.width << ", y2=" << roi.y + roi.height
+                 << ", valid=" << roi.valid() << '\n';
+    }
+    std::cout << crop_log.str() << std::flush;
+
+    t = now_ms();
+    stage.text_prompts = input.text_prompts;
+    stage.confidence_threshold = input.confidence_threshold;
+    for (const auto& roi : crop_rois)
+    {
+        if (!roi.valid()) continue;
+        const int x = roi.x, y = roi.y, w = roi.width, h = roi.height;
+        // Decode in local ROI coordinates, but sample Vision input from the
+        // FULL image. Near a crop's right/bottom edge TRT may read the next
+        // original-image pixel, not a clamped pixel from an extracted ROI.
+        const cv::Rect crop(x, y, w, h);
+        stage.image = input.image(crop);
+        encode(input.image, &crop);
+        auto local = decode_current_image(stage, true);
+        for (auto& det : local)
+        {
+            // postprocess already clips boxes/masks to ROI dimensions. Integer
+            // translation preserves bbox-relative mask origin and dimensions.
+            det.box.left += x; det.box.right += x;
+            det.box.top += y; det.box.bottom += y;
+            results.push_back(std::move(det));
+        }
+        ++stats.crops_processed;
+    }
+    stats.crop_refine_ms = now_ms() - t;
+
+    t = now_ms();
+    std::vector<sam3::refine::Rect> boxes;
+    std::vector<float> scores;
+    std::vector<std::string> labels;
+    for (const auto& det : results)
+    {
+        boxes.push_back({det.box.left, det.box.top, det.box.right, det.box.bottom});
+        scores.push_back(det.score); labels.push_back(det.class_name);
+    }
+    object::DetectionBoxArray kept;
+    for (size_t idx : sam3::refine::nms_indices(boxes, scores, labels))
+        kept.push_back(std::move(results[idx]));
+    stats.nms_ms = now_ms() - t;
+    stats.total_ms = now_ms() - started;
+    std::cout << "[Refine] pre_detections=" << stats.pre_detections
+              << " candidate_crops=" << stats.candidate_crops << " crops=" << stats.crops_processed
+              << " limited=" << stats.limited << " merge=" << input.merge_results
+              << " pre_ms=" << stats.pre_detect_ms << " full_ms=" << stats.full_refine_ms
+              << " plan_ms=" << stats.crop_plan_ms << " crops_ms=" << stats.crop_refine_ms
+              << " nms_ms=" << stats.nms_ms << " total_ms=" << stats.total_ms << std::endl;
+    return kept;
 }
 
 object::DetectionBoxArray Sam3Infer::postprocess(const cv::Mat& original_image,
@@ -461,25 +711,6 @@ object::DetectionBoxArray Sam3Infer::postprocess(const cv::Mat& original_image,
     std::sort(score_indices.begin(), score_indices.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
-    // 批量 CANN mask 解码；失败时回退到单张 CPU/OpenCV 解码
-    std::vector<int> indices;
-    indices.reserve(score_indices.size());
-    for (const auto& [score, idx] : score_indices)
-    {
-        indices.push_back(idx);
-    }
-
-    std::vector<cv::Mat> cann_masks;
-    bool cann_mask_ok = false;
-    if (cann_mask_ok && need_mask && !indices.empty())
-    {
-        // cann_mask_ok = mask_postprocess_.process(pred_masks_buf, indices, orig_h, orig_w, cann_masks);
-        if (!cann_mask_ok)
-        {
-            std::cerr << "CANN mask postprocess failed, fallback to CPU" << std::endl;
-        }
-    }
-
     for (size_t i = 0; i < score_indices.size(); ++i)
     {
         const auto& [score, idx] = score_indices[i];
@@ -501,77 +732,25 @@ object::DetectionBoxArray Sam3Infer::postprocess(const cv::Mat& original_image,
         det.class_id   = 0;
         det.class_name = class_name.empty() ? "object" : class_name;
 
-        // 解码 mask：复制 -> 阈值 -> resize 到原图 -> 裁剪到目标框
+        // TRT-compatible box-relative mask: sample the full 288x288 logits
+        // with the global half-pixel affine + integer box origin, then >0.5.
         if (need_mask)
         {
-            cv::Mat resized_mask;
-            bool have_mask = false;
-
-            if (cann_mask_ok && i < cann_masks.size())
-            {
-                resized_mask = cann_masks[i];
-                have_mask    = true;
-            }
-            else
-            {
-                std::vector<float> mask_raw(MASK_SIZE * MASK_SIZE);
-                CHECK_ACL(aclrtMemcpy(mask_raw.data(), mask_bytes,
-                                    static_cast<char*>(pred_masks_buf) + idx * mask_bytes,
-                                    mask_bytes,
-                                    ACL_MEMCPY_DEVICE_TO_HOST));
-
-                // 2. 计算原图尺度下的目标 ROI 坐标
-                int roi_x = static_cast<int>(std::max(0.0f, x1));
-                int roi_y = static_cast<int>(std::max(0.0f, y1));
-                int roi_w = static_cast<int>(std::min(static_cast<float>(orig_w), x2)) - roi_x;
-                int roi_h = static_cast<int>(std::min(static_cast<float>(orig_h), y2)) - roi_y;
-
-                if (roi_w > 0 && roi_h > 0)
-                {
-                    // 3. 计算原图到低分辨率 mask 空间的缩放比例
-                    float scale_x = (float)MASK_SIZE / orig_w;
-                    float scale_y = (float)MASK_SIZE / orig_h;
-
-                    // 4. 将原图的 ROI 映射回 288x288 的低分辨率空间
-                    int low_x = static_cast<int>(std::round(roi_x * scale_x));
-                    int low_y = static_cast<int>(std::round(roi_y * scale_y));
-                    int low_w = static_cast<int>(std::round((roi_x + roi_w) * scale_x)) - low_x;
-                    int low_h = static_cast<int>(std::round((roi_y + roi_h) * scale_y)) - low_y;
-
-                    // 边界安全防护：防止浮点误差导致越界
-                    low_x = std::max(0, std::min(low_x, MASK_SIZE - 1));
-                    low_y = std::max(0, std::min(low_y, MASK_SIZE - 1));
-                    low_w = std::max(1, std::min(low_w, MASK_SIZE - low_x));
-                    low_h = std::max(1, std::min(low_h, MASK_SIZE - low_y));
-
-                    cv::Rect low_roi(low_x, low_y, low_w, low_h);
-
-                    // 5. 截取低分辨率下的目标局部 Mask
-                    cv::Mat mask_mat(MASK_SIZE, MASK_SIZE, CV_32FC1, mask_raw.data());
-                    cv::Mat cropped_low = mask_mat(low_roi).clone(); // 使用 clone 拷贝数据
-
-                    // 6. 仅对该局部区域使用稳定的 cv::resize 进行放大
-                    cv::Mat resized_float;
-                    cv::resize(cropped_low, resized_float, cv::Size(roi_w, roi_h), 0, 0, cv::INTER_LINEAR);
-
-                    // 7. 二值化
-                    cv::Mat binary_mask;
-                    cv::threshold(resized_float, binary_mask, 0.0f, 255.0f, cv::THRESH_BINARY);
-
-                    // 8. 封装结果
-                    object::Segmentation seg;
-                    binary_mask.convertTo(seg.mask, CV_8UC1);
-                    seg.keep_largest_part();
-                    det.segmentation = seg;
-                }
-            }
-
-            if (have_mask)
-            {
-                // seg.mask = resized_mask.clone();
-                // seg.keep_largest_part();
-                // det.segmentation = seg;
-            }
+            std::vector<float> mask_raw(MASK_SIZE * MASK_SIZE);
+            CHECK_ACL(aclrtMemcpy(mask_raw.data(), mask_bytes,
+                                static_cast<char*>(pred_masks_buf) + idx * mask_bytes,
+                                mask_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+            const int roi_x = static_cast<int>(x1), roi_y = static_cast<int>(y1);
+            const int roi_w = std::max(1, static_cast<int>(x2) - roi_x);
+            const int roi_h = std::max(1, static_cast<int>(y2) - roi_y);
+            const auto matrix = sam3::trt::mask_inverse(MASK_SIZE, MASK_SIZE, orig_w, orig_h, roi_x, roi_y);
+            object::Segmentation seg;
+            seg.mask.create(roi_h, roi_w, CV_8UC1);
+            sam3::trt::warp_mask_rows(mask_raw.data(), MASK_SIZE, MASK_SIZE,
+                                     seg.mask.data, seg.mask.step[0], roi_w, matrix, 0, roi_h);
+            // Preserve all components and holes, matching TRT. Do not run
+            // keep_largest_part(), which also fills holes with drawContours.
+            det.segmentation = seg;
         }
 
         boxes.push_back(det);
